@@ -75,14 +75,17 @@ void RouteConfigUpdateReceiverImpl::updateConfig(const Protobuf::Message& route_
 
   Protobuf::Any route_config_any;
   MessageUtil::packFrom(route_config_any, route_config_proto);
-  updateState(std::move(route_config_any), std::move(route_config_name), hashes, version_info,
-              std::move(config), std::move(update_init_manager), std::move(update_id));
+  updateState(std::move(route_config_any), std::move(route_config_name), hashes,
+              hashes.has_value() ? hashes->hash : MessageUtil::hash(route_config_proto),
+              version_info, std::move(config), std::move(update_init_manager),
+              std::move(update_id));
 }
 
 void RouteConfigUpdateReceiverImpl::updateState(
     Protobuf::Any route_config_any, std::string route_config_name,
-    std::optional<ConfigHashes> hashes, absl::string_view version_info, ConfigConstSharedPtr config,
-    std::unique_ptr<Init::ManagerImpl> update_init_manager, std::string update_id) {
+    std::optional<ConfigHashes> hashes, uint64_t resource_hash, absl::string_view version_info,
+    ConfigConstSharedPtr config, std::unique_ptr<Init::ManagerImpl> update_init_manager,
+    std::string update_id) {
   // Abort a previous warming update first to ensure the init watcher will never be notified when
   // destroying the previous configuration.
   if (warmer_.warming()) {
@@ -92,6 +95,7 @@ void RouteConfigUpdateReceiverImpl::updateState(
   }
 
   warming_state_.route_config_any_ = std::move(route_config_any);
+  warming_state_.resource_hash_ = resource_hash;
   warming_state_.route_config_name_ = std::move(route_config_name);
   warming_state_.config_ = std::move(config);
   // If previously, there was a pending RDS update that contains hashes. And then a new VHDS
@@ -153,6 +157,7 @@ void RouteConfigUpdateReceiverImpl::onConfigWarmed() {
 
   if (warming_state_.route_config_any_.has_value()) {
     route_config_any_ = std::move(*warming_state_.route_config_any_);
+    resource_hash_ = warming_state_.resource_hash_;
     route_config_name_ = std::move(warming_state_.route_config_name_);
     config_ = std::move(warming_state_.config_);
     // Only update the last config hashes if they were set in the warming state.

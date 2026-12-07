@@ -5,6 +5,7 @@
 #include "envoy/admin/v3/config_dump_shared.pb.h"
 #include "envoy/admin/v3/config_dump_shared.pb.validate.h"
 #include "envoy/config/route/v3/route.pb.h"
+#include "envoy/config/worker_config_update_notifier.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/stats/scope.h"
@@ -771,6 +772,15 @@ TEST_F(RdsImplTest, VHDSAddedByALaterRDSUpdate) {
 TEST_F(RdsImplTest, VhdsUpdatePublishesWithoutRecreatingTheVhdsSubscription) {
   setup();
 
+  std::vector<uint64_t> installed_hashes;
+  auto handle =
+      Envoy::Config::WorkerConfigUpdateNotifier::get(server_factory_context_.singletonManager())
+          ->addCallback<envoy::config::route::v3::RouteConfiguration>(
+              "foo_route_config", [&](const auto& resource, const auto& update) {
+                EXPECT_EQ(MessageUtil::hash(resource), update.hash_);
+                installed_hashes.push_back(update.hash_);
+              });
+
   auto rds_response = TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(
       vhdsRdsConfigJson("1"));
   const auto decoded_rds_resources =
@@ -795,6 +805,9 @@ TEST_F(RdsImplTest, VhdsUpdatePublishesWithoutRecreatingTheVhdsSubscription) {
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(first_vhds_resources);
   EXPECT_OK(vhds_callbacks->onConfigUpdate(first_decoded_vhds_resources.refvec_, {}, "2"));
   EXPECT_EQ(1UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  auto& receiver =
+      *static_cast<RdsRouteConfigProviderImpl&>(*rds_).subscription().routeConfigUpdate();
+  const auto dedup_hash = receiver.configHash();
 
   // Deliver a second VHDS update through the same subscription.
   const auto second_vhds_resources = vhdsResources("baz", "baz");
@@ -810,6 +823,21 @@ TEST_F(RdsImplTest, VhdsUpdatePublishesWithoutRecreatingTheVhdsSubscription) {
   // The RDS publishing path ran for each VHDS update, which is what propagates the rebuilt route
   // configuration to the update callbacks.
   EXPECT_EQ(2UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  ASSERT_EQ(2, installed_hashes.size());
+  EXPECT_NE(installed_hashes[0], installed_hashes[1]);
+  EXPECT_EQ(dedup_hash, receiver.configHash());
+  EXPECT_OK(rds_callbacks_->onConfigUpdate(decoded_rds_resources.refvec_, "4"));
+  EXPECT_EQ(2UL, scope_.counter("foo.rds.foo_route_config.config_reload").value());
+  EXPECT_EQ(2, installed_hashes.size());
+
+  auto changed_rds = TestUtility::anyConvert<envoy::config::route::v3::RouteConfiguration>(
+      rds_response.resources(0));
+  changed_rds.set_ignore_port_in_host_matching(true);
+  const auto changed_resources = TestUtility::decodeResources({changed_rds});
+  EXPECT_OK(rds_callbacks_->onConfigUpdate(changed_resources.refvec_, "5"));
+  ASSERT_EQ(3, installed_hashes.size());
+  EXPECT_EQ(MessageUtil::hash(changed_rds), receiver.configHash());
+  EXPECT_NE(receiver.configHash(), installed_hashes.back());
 
   EXPECT_EQ("foo", route(Http::TestRequestHeaderMapImpl{{":authority", "bar"}, {":path", "/"}})
                        ->routeEntry()

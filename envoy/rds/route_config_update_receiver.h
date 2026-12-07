@@ -75,9 +75,12 @@ public:
   virtual bool configWarming() const PURE;
 
   /**
-   * @return uint64_t the hash value of RouteConfiguration.
+   * @return uint64_t the hash of the last RDS input, used for duplicate detection.
    */
   virtual uint64_t configHash() const PURE;
+
+  /** @return the hash of the installed resource, including updates supplied by VHDS. */
+  virtual uint64_t resourceHash() const { return configHash(); }
 
   /**
    * @return std::optional<RouteConfigProvider::ConfigInfo> containing an instance of

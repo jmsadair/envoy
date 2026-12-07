@@ -136,8 +136,10 @@ absl::Status RouteConfigUpdateReceiverImpl::onRdsUpdate(const Protobuf::Message&
   // update the state and start warming up.
   Protobuf::Any route_config_any;
   MessageUtil::packFrom(route_config_any, *new_route_config);
-  base_.updateState(std::move(route_config_any), new_route_config->name(), new_hashes, version_info,
-                    std::move(config), std::move(update_init_manager), std::move(update_id));
+  base_.updateState(std::move(route_config_any), new_route_config->name(), new_hashes,
+                    has_vhds ? MessageUtil::hash(*new_route_config) : new_hashes->hash,
+                    version_info, std::move(config), std::move(update_init_manager),
+                    std::move(update_id));
 
   // Now, the state is updated and previous warming update is aborted (if any), we can update the
   // VHDS subscription here. So the destruction of the previous subscription will not bring any

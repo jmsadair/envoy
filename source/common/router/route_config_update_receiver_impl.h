@@ -75,6 +75,7 @@ public:
   }
   bool configWarming() const override { return base_.warmer_.warming(); }
   uint64_t configHash() const override { return base_.configHash(); }
+  uint64_t resourceHash() const override { return base_.resourceHash(); }
   const std::optional<Rds::RouteConfigProvider::ConfigInfo>& configInfo() const override {
     return base_.configInfo();
   }

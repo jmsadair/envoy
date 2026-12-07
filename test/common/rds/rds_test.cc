@@ -450,10 +450,16 @@ public:
 
   absl::Status before_provider_update_status_;
   absl::Status after_provider_update_status_;
+  std::function<void()> after_provider_update_;
 
 private:
   absl::Status beforeProviderUpdate() override { return before_provider_update_status_; }
-  absl::Status afterProviderUpdate() override { return after_provider_update_status_; }
+  absl::Status afterProviderUpdate() override {
+    if (after_provider_update_) {
+      after_provider_update_();
+    }
+    return after_provider_update_status_;
+  }
 };
 
 class RdsWarmingTest : public RdsTestBase {
@@ -461,13 +467,13 @@ public:
   RdsWarmingTest()
       : provider_manager_(server_factory_context_.admin_, "trds_warming_routes", proto_traits_) {}
 
-  void createProvider() {
+  void createProvider(RdsRouteConfigSubscriptionSharedPtr* retained_subscription = nullptr) {
     envoy::extensions::filters::network::thrift_proxy::v3::Trds rds;
     rds.mutable_config_source()->set_path("dummy");
     rds.set_route_config_name("test_route");
     provider_ = provider_manager_.addDynamicProvider(
         rds, rds.route_config_name(), outer_init_manager_,
-        [this, &rds](uint64_t manager_identifier)
+        [this, &rds, retained_subscription](uint64_t manager_identifier)
             -> absl::StatusOr<std::pair<RouteConfigProviderSharedPtr, const Init::Target*>> {
           auto config_update = std::make_unique<RouteConfigUpdateReceiverImpl>(
               config_traits_, proto_traits_, server_factory_context_);
@@ -482,6 +488,9 @@ public:
                   rds.route_config_name(), manager_identifier, server_factory_context_,
                   "test_listener.", "TRDS", provider_manager_, creation_status);
           RETURN_IF_NOT_OK(creation_status);
+          if (retained_subscription != nullptr) {
+            *retained_subscription = subscription;
+          }
           auto provider = std::make_shared<TestRouteConfigProviderImpl>(std::move(subscription),
                                                                         server_factory_context_);
           return std::make_pair(provider, &provider->subscription().initTarget());
@@ -949,6 +958,32 @@ TEST_F(RdsWorkerConfigUpdateTest, FailedPublishIsNotNotified) {
   EXPECT_TRUE(updates_.empty());
 }
 
+TEST_F(RdsWorkerConfigUpdateTest, ReentrantFailedPublishDoesNotCompleteTheNewerVersion) {
+  config_traits_.warming_ = false;
+  createProvider();
+  auto handle = subscribe();
+  deferWorkerUpdates();
+  bool reentered = false;
+  static_cast<TestRdsRouteConfigSubscription&>(provider().subscription()).after_provider_update_ =
+      [&] {
+        if (reentered) {
+          return;
+        }
+        reentered = true;
+        provider().publish_status_ = absl::InvalidArgumentError("publishing failed");
+        EXPECT_TRUE(pushUpdate(routeConfig("2", "bar")).ok());
+      };
+  init_watcher_.expectReady();
+  EXPECT_LOG_CONTAINS("warn", "publishing failed",
+                      EXPECT_TRUE(pushUpdate(routeConfig("1", "foo")).ok()));
+  ASSERT_EQ(1, pending_completions_.size());
+  completeWorkerUpdates();
+  EXPECT_EQ(1, workerUpdates());
+  EXPECT_TRUE(updates_.empty());
+  auto late = subscribe();
+  EXPECT_TRUE(updates_.empty());
+}
+
 // An update that doesn't change the route configuration isn't applied, and isn't notified either.
 TEST_F(RdsWorkerConfigUpdateTest, NoopUpdateIsNotNotified) {
   config_traits_.warming_ = false;
@@ -1120,6 +1155,61 @@ TEST_F(RdsWorkerConfigUpdateTest, CompletionAfterProviderIsDestroyed) {
 
   provider_.reset();
   completeWorkerUpdates();
+  EXPECT_TRUE(updates_.empty());
+}
+
+TEST_F(RdsWorkerConfigUpdateTest, HookCanDestroyProviderBeforeCompletionBarrier) {
+  config_traits_.warming_ = false;
+  RdsRouteConfigSubscriptionSharedPtr retained_subscription;
+  createProvider(&retained_subscription);
+  auto handle = subscribe();
+  deferWorkerUpdates();
+  subscription().after_provider_update_ = [this]() { provider_.reset(); };
+  init_watcher_.expectReady();
+  EXPECT_TRUE(pushUpdate(routeConfig("1", "foo")).ok());
+  EXPECT_EQ(nullptr, provider_);
+  EXPECT_TRUE(pending_completions_.empty());
+  EXPECT_EQ(0, workerUpdates());
+  EXPECT_TRUE(updates_.empty());
+}
+
+TEST_F(RdsWorkerConfigUpdateTest, CallbackCanDestroySubscriptionDuringNotify) {
+  config_traits_.warming_ = false;
+  createProvider();
+  deferWorkerUpdates();
+  auto destroy =
+      Envoy::Config::WorkerConfigUpdateNotifier::get(server_factory_context_.singletonManager())
+          ->addCallback(RouteConfigType, "test_route", [this](const auto& update) {
+            provider_.reset();
+            envoy::config::route::v3::RouteConfiguration config;
+            ASSERT_TRUE(update.resource_.UnpackTo(&config));
+            EXPECT_EQ("foo", config.virtual_hosts(0).name());
+            EXPECT_EQ("1", update.version_);
+          });
+  auto handle = subscribe();
+  init_watcher_.expectReady();
+  EXPECT_TRUE(pushUpdate(routeConfig("1", "foo")).ok());
+  completeWorkerUpdates();
+  ASSERT_EQ(1, updates_.size());
+  expectRouteConfig(updates_[0], "1", "foo");
+}
+
+TEST_F(RdsWorkerConfigUpdateTest, CallbackCanDestroySubscriptionDuringCatchup) {
+  config_traits_.warming_ = false;
+  createProvider();
+  init_watcher_.expectReady();
+  EXPECT_TRUE(pushUpdate(routeConfig("1", "foo")).ok());
+  auto handle =
+      Envoy::Config::WorkerConfigUpdateNotifier::get(server_factory_context_.singletonManager())
+          ->addCallback(RouteConfigType, "test_route", [this](const auto& update) {
+            provider_.reset();
+            envoy::config::route::v3::RouteConfiguration config;
+            ASSERT_TRUE(update.resource_.UnpackTo(&config));
+            EXPECT_EQ("foo", config.virtual_hosts(0).name());
+            EXPECT_EQ("test_route", update.resource_name_);
+            EXPECT_EQ("1", update.version_);
+          });
+  auto late = subscribe();
   EXPECT_TRUE(updates_.empty());
 }
 

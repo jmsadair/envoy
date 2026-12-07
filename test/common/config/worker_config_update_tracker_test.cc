@@ -136,6 +136,42 @@ TEST_F(WorkerConfigUpdateTrackerTest, TrackerDestroyed) {
   EXPECT_TRUE(updates_.empty());
 }
 
+TEST_F(WorkerConfigUpdateTrackerTest, NotifyCanDestroyTrackerAndResource) {
+  auto notifier = WorkerConfigUpdateNotifier::get(singleton_manager_);
+  auto first = notifier->addCallback(Type, "foo", [&](const WorkerConfigUpdate& update) {
+    tracker_.reset();
+    resource_.Clear();
+    version_.clear();
+    EXPECT_EQ("1", update.version_);
+    EXPECT_FALSE(update.resource_.value().empty());
+  });
+  auto second = subscribe();
+  auto complete = publish("1");
+  complete();
+  EXPECT_THAT(updates_, testing::ElementsAre("google.protobuf.StringValue/foo@1#42=1"));
+  auto late = subscribe();
+  EXPECT_EQ(1, updates_.size());
+}
+
+TEST_F(WorkerConfigUpdateTrackerTest, CatchupCanDestroyTrackerAndResource) {
+  auto complete = publish("1");
+  complete();
+  auto handle = WorkerConfigUpdateNotifier::get(singleton_manager_)
+                    ->addCallback(Type, "foo", [&](const WorkerConfigUpdate& update) {
+                      tracker_.reset();
+                      resource_.Clear();
+                      version_.clear();
+                      EXPECT_EQ(Type, update.resource_type_);
+                      EXPECT_EQ("foo", update.resource_name_);
+                      EXPECT_EQ("1", update.version_);
+                      Protobuf::StringValue value;
+                      ASSERT_TRUE(update.resource_.UnpackTo(&value));
+                      EXPECT_EQ("1", value.value());
+                    });
+  auto late = subscribe();
+  EXPECT_TRUE(updates_.empty());
+}
+
 // A version that is installed on every worker but no longer available is a bug.
 TEST_F(WorkerConfigUpdateTrackerTest, InstalledVersionNotAvailable) {
   auto handle = subscribe();

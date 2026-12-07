@@ -54,9 +54,9 @@ public:
 
 // The notifier is a pinned singleton, so it stays alive even if no one holds it.
 TEST_F(WorkerConfigUpdateNotifierImplTest, IsPinnedSingleton) {
-  WorkerConfigUpdateNotifierImpl* notifier = notifier_.get();
+  std::weak_ptr<WorkerConfigUpdateNotifierImpl> notifier = notifier_;
   notifier_.reset();
-  EXPECT_EQ(notifier, WorkerConfigUpdateNotifierImpl::get(singleton_manager_).get());
+  EXPECT_FALSE(notifier.expired());
 }
 
 // Callbacks are only invoked for the resource type and name that they watch, until their handle is
@@ -112,6 +112,97 @@ TEST_F(WorkerConfigUpdateNotifierImplTest, RemovedSourceIsNotReported) {
   EXPECT_THAT(updates_, testing::ElementsAre("test.TypeA/foo@2#42"));
 }
 
+TEST_F(WorkerConfigUpdateNotifierImplTest, SameNameSourcesFanOut) {
+  TestSource first(TypeA, "foo");
+  TestSource second(TypeA, "foo");
+  first.installed_ = second.installed_ = true;
+  second.version_ = "2";
+  auto first_source = notifier_->addSource(TypeA, "foo", first);
+  auto second_source = notifier_->addSource(TypeA, "foo", second);
+  auto callback = subscribe(TypeA, "foo");
+  EXPECT_THAT(updates_, testing::ElementsAre("test.TypeA/foo@1#42", "test.TypeA/foo@2#42"));
+  notifier_->notify(first.update());
+  notifier_->notify(second.update());
+  EXPECT_THAT(updates_, testing::ElementsAre("test.TypeA/foo@1#42", "test.TypeA/foo@2#42",
+                                             "test.TypeA/foo@1#42", "test.TypeA/foo@2#42"));
+}
+
+TEST_F(WorkerConfigUpdateNotifierImplTest, CallbacksCanDeleteSelfAndNextHandle) {
+  TestSource source(TypeA, "foo");
+  Common::CallbackHandlePtr self, next;
+  self = notifier_->addCallback(TypeA, "foo", [&](const WorkerConfigUpdate&) {
+    self.reset();
+    next.reset();
+  });
+  next = notifier_->addCallback(TypeA, "foo", [](const WorkerConfigUpdate&) { FAIL(); });
+  auto last = subscribe(TypeA, "foo");
+  notifier_->notify(source.update());
+  notifier_->notify(source.update());
+  EXPECT_EQ(2, updates_.size());
+  last.reset();
+  auto replacement = subscribe(TypeA, "foo");
+  notifier_->notify(source.update());
+  EXPECT_EQ(3, updates_.size());
+}
+
+TEST_F(WorkerConfigUpdateNotifierImplTest, CatchupCanDestroyCurrentAndNextSource) {
+  auto first = std::make_unique<TestSource>(TypeA, "foo");
+  auto second = std::make_unique<TestSource>(TypeA, "foo");
+  first->installed_ = second->installed_ = true;
+  first->resource_.set_value("installed");
+  auto first_handle = notifier_->addSource(TypeA, "foo", *first);
+  auto second_handle = notifier_->addSource(TypeA, "foo", *second);
+  int calls = 0;
+  auto callback = notifier_->addCallback(TypeA, "foo", [&](const WorkerConfigUpdate& update) {
+    ++calls;
+    first_handle.reset();
+    second_handle.reset();
+    first.reset();
+    second.reset();
+    EXPECT_EQ(TypeA, update.resource_type_);
+    EXPECT_EQ("foo", update.resource_name_);
+    EXPECT_EQ("1", update.version_);
+    EXPECT_EQ("installed", update.resource_.value());
+  });
+  EXPECT_EQ(1, calls);
+  auto late = subscribe(TypeA, "foo");
+  EXPECT_TRUE(updates_.empty());
+}
+
+TEST_F(WorkerConfigUpdateNotifierImplTest, NotifyOwnsResourceThroughoutDelivery) {
+  auto source = std::make_unique<TestSource>(TypeA, "foo");
+  source->resource_.set_value("installed");
+  auto first = notifier_->addCallback(TypeA, "foo", [&](const WorkerConfigUpdate& update) {
+    source.reset();
+    EXPECT_EQ("installed", update.resource_.value());
+  });
+  auto second = notifier_->addCallback(TypeA, "foo", [&](const WorkerConfigUpdate& update) {
+    EXPECT_EQ(TypeA, update.resource_type_);
+    EXPECT_EQ("foo", update.resource_name_);
+    EXPECT_EQ("1", update.version_);
+    EXPECT_EQ("installed", update.resource_.value());
+  });
+  notifier_->notify(source->update());
+}
+
+TEST_F(WorkerConfigUpdateNotifierImplTest, ReentrantSubscriptionsOnlyReceiveFutureUpdates) {
+  TestSource source(TypeA, "foo");
+  source.installed_ = true;
+  auto source_handle = notifier_->addSource(TypeA, "foo", source);
+  Common::CallbackHandlePtr handle;
+  int calls = 0;
+  WorkerConfigUpdateNotifier::Callback callback = [&](const WorkerConfigUpdate&) {
+    ++calls;
+    handle = notifier_->addCallback(TypeA, "foo", callback);
+  };
+  handle = notifier_->addCallback(TypeA, "foo", callback);
+  EXPECT_EQ(1, calls);
+  notifier_->notify(source.update());
+  EXPECT_EQ(2, calls);
+  notifier_->notify(source.update());
+  EXPECT_EQ(3, calls);
+}
+
 // A typed callback watches the resource type of its proto, and is invoked with the installed
 // resource unpacked into it, both right away and on later updates.
 TEST_F(WorkerConfigUpdateNotifierImplTest, TypedCallback) {
@@ -123,11 +214,13 @@ TEST_F(WorkerConfigUpdateNotifierImplTest, TypedCallback) {
   auto source_handle = notifier_->addSource(installed.type_, installed.name_, installed);
 
   std::vector<std::string> values;
-  auto handle = notifier_->addCallback<Protobuf::StringValue>(
-      "foo", [&values](const Protobuf::StringValue& resource, const WorkerConfigUpdate& update) {
-        EXPECT_EQ("google.protobuf.StringValue", update.resource_type_);
-        values.push_back(resource.value());
-      });
+  auto handle = WorkerConfigUpdateNotifier::get(singleton_manager_)
+                    ->addCallback<Protobuf::StringValue>(
+                        "foo", [&values](const Protobuf::StringValue& resource,
+                                         const WorkerConfigUpdate& update) {
+                          EXPECT_EQ("google.protobuf.StringValue", update.resource_type_);
+                          values.push_back(resource.value());
+                        });
   EXPECT_THAT(values, testing::ElementsAre("installed"));
 
   TestSource updated("google.protobuf.StringValue", "foo");

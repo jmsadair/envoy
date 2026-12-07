@@ -234,6 +234,9 @@ envoy_cc_library(
     deps = [
         "//envoy/common:callback",
         "//envoy/common:pure_lib",
+        "//envoy/singleton:manager_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/config:resource_name_lib",
         "//source/common/protobuf",
         "@abseil-cpp//absl/strings",
     ],

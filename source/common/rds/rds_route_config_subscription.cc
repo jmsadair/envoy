@@ -82,7 +82,7 @@ RdsRouteConfigSubscription::RdsRouteConfigSubscription(
           return std::nullopt;
         }
         return Envoy::Config::WorkerConfigUpdateTracker::Resource{
-            config_info->config_, config_info->version_, config_update_info_->configHash()};
+            config_info->config_, config_info->version_, config_update_info_->resourceHash()};
       },
       [this]() { stats_.config_reload_worker_complete_.inc(); });
   auto subscription_or_error =
@@ -179,6 +179,7 @@ void RdsRouteConfigSubscription::onConfigWarmed() {
   // Marked as published even if the provider fails to publish it below, since config_update_info_
   // has moved on regardless and no longer holds what earlier publishes installed on the workers.
   worker_config_update_tracker_->publish();
+  const auto complete = worker_config_update_tracker_->completionCallback();
   stats_.config_reload_.inc();
   stats_.config_reload_time_ms_.set(DateUtil::nowToMilliseconds(factory_context_.timeSource()));
 
@@ -194,10 +195,14 @@ void RdsRouteConfigSubscription::onConfigWarmed() {
   ENVOY_LOG(debug, "rds: loading new configuration: config_name={} hash={}", route_config_name_,
             config_update_info_->configHash());
 
+  const auto* updated_provider = route_config_provider_;
+  bool provider_updated = false;
   if (route_config_provider_ != nullptr) {
     if (const absl::Status status = route_config_provider_->onConfigUpdate(); !status.ok()) {
       ENVOY_LOG(warn, "rds: onConfigUpdate() failed for route config '{}': {}", route_config_name_,
                 status.message());
+    } else {
+      provider_updated = true;
     }
   }
 
@@ -207,6 +212,11 @@ void RdsRouteConfigSubscription::onConfigWarmed() {
   }
 
   local_init_target_.ready();
+
+  if (provider_updated && route_config_provider_ == updated_provider &&
+      route_config_provider_ != nullptr) {
+    route_config_provider_->onConfigUpdateComplete(complete);
+  }
 }
 
 absl::Status RdsRouteConfigSubscription::onConfigUpdate(

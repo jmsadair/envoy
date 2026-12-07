@@ -127,6 +127,7 @@ struct WarmingConfigState {
   std::string version_info_;
   // This will be nullopt if the state is generated from VHDS updates.
   std::optional<ConfigHashes> last_config_hashes_;
+  uint64_t resource_hash_{};
   SystemTime last_updated_;
 
   void clear() {
@@ -135,6 +136,7 @@ struct WarmingConfigState {
     config_.reset();
     version_info_.clear();
     last_config_hashes_.reset();
+    resource_hash_ = 0;
     last_updated_ = SystemTime{};
   }
 };
@@ -175,6 +177,7 @@ public:
   bool configWarming() const override { return warmer_.warming(); }
 
   uint64_t configHash() const override { return last_config_hashes_.hash; }
+  uint64_t resourceHash() const override { return resource_hash_; }
   uint64_t serializedConfigHashForTest() const { return last_config_hashes_.serialized_hash; }
   const std::optional<RouteConfigProvider::ConfigInfo>& configInfo() const override;
   ConfigConstSharedPtr parsedConfiguration() const override { return config_; }
@@ -184,8 +187,8 @@ private:
   friend class Envoy::Router::RouteConfigUpdateReceiverImpl;
 
   void updateState(Protobuf::Any route_config_any, std::string route_config_name,
-                   std::optional<ConfigHashes> hashes, absl::string_view version_info,
-                   ConfigConstSharedPtr config,
+                   std::optional<ConfigHashes> hashes, uint64_t resource_hash,
+                   absl::string_view version_info, ConfigConstSharedPtr config,
                    std::unique_ptr<Init::ManagerImpl> update_init_manager, std::string update_id);
 
   void onConfigWarmed();
@@ -197,6 +200,7 @@ private:
   Protobuf::Any route_config_any_;
   std::string route_config_name_;
   ConfigHashes last_config_hashes_;
+  uint64_t resource_hash_{};
   SystemTime last_updated_;
   std::optional<RouteConfigProvider::ConfigInfo> config_info_;
   ConfigConstSharedPtr config_;
